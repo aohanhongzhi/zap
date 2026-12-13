@@ -23,6 +23,8 @@ use winit::{
     event::{ElementState, Event, MouseButton, StartCause, Touch, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow},
 };
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use x11rb::{protocol::xproto, rust_connection::RustConnection};
 
 use crate::actions::StandardAction;
 use crate::event::ModifiersState;
@@ -1450,25 +1452,72 @@ impl EventLoop {
 
     /// Takes all pending dropped files and creates a single DragAndDropFiles event.
     fn handle_debounced_drag_drop(&mut self, window_id: winit::window::WindowId) {
-        let Some(window_state) = self.state.windows.get_mut(&window_id) else {
-            return;
+        let (paths, ui_window_id, fallback_location) = {
+            let Some(window_state) = self.state.windows.get_mut(&window_id) else {
+                return;
+            };
+
+            window_state.has_pending_drag_drop_timer = false;
+
+            if window_state.pending_drag_drop_files.is_empty() {
+                return;
+            }
+
+            (
+                std::mem::take(&mut window_state.pending_drag_drop_files),
+                window_state.window_id,
+                window_state.last_cursor_position.to_vec2f(),
+            )
         };
 
-        window_state.has_pending_drag_drop_timer = false;
-
-        if window_state.pending_drag_drop_files.is_empty() {
-            return;
-        }
-
-        // Take ownership of accumulated files
-        let paths = std::mem::take(&mut window_state.pending_drag_drop_files);
-
-        let location = window_state.last_cursor_position.to_vec2f();
+        let location = self.drag_drop_location(ui_window_id, fallback_location);
 
         // Create and dispatch the batched drag-and-drop event
         let drag_drop_event = crate::Event::DragAndDropFiles { paths, location };
 
         self.handle_converted_warpui_event(window_id, drag_drop_event);
+    }
+
+    /// Resolve the position at which a native file drop completed.
+    ///
+    /// On X11, XDND grabs the pointer, so winit never delivers `CursorMoved` events
+    /// while the user is dragging a file. The cached cursor position is therefore
+    /// stale and the drop event would be routed to the wrong UI element (or nowhere).
+    /// Query the pointer directly and translate it into the window's logical coordinate
+    /// space. Other platforms keep using the last cursor position.
+    fn drag_drop_location(&self, ui_window_id: crate::WindowId, fallback: Vector2F) -> Vector2F {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let queried = self
+                .ui_app
+                .read(|ctx| ctx.windows().platform_window(ui_window_id))
+                .and_then(|window| {
+                    let window = downcast_window(window.as_ref());
+                    let x11_window_id = window.x11_window_id()?;
+                    let (conn, _) = RustConnection::connect(None).ok()?;
+                    let pointer = xproto::query_pointer(&conn, x11_window_id)
+                        .ok()?
+                        .reply()
+                        .ok()?;
+                    if !pointer.same_screen {
+                        return None;
+                    }
+                    let scale = window.backing_scale_factor();
+                    if scale <= 0. {
+                        return None;
+                    }
+                    Some(vec2f(
+                        pointer.win_x as f32 / scale,
+                        pointer.win_y as f32 / scale,
+                    ))
+                });
+            queried.unwrap_or(fallback)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = ui_window_id;
+            fallback
+        }
     }
 
     /// Handles a request to close the window with the given warpui and winit

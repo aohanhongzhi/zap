@@ -28,6 +28,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::monitor::MonitorHandle;
 #[cfg(windows)]
 use winit::platform::windows::{BackdropType, WindowExtWindows};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, WindowLevel};
 use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalSize, Position, Size},
@@ -760,6 +762,22 @@ impl Window {
 
     pub fn titlebar_height(&self) -> f32 {
         self.titlebar_height.get()
+    }
+
+    /// The X11 window ID for this window, when running on X11.
+    ///
+    /// Used to query the pointer position during a native file drag: XDND grabs the
+    /// pointer, so winit does not deliver `CursorMoved` events while a file is being
+    /// dragged, leaving the last cached cursor position stale.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) fn x11_window_id(&self) -> Option<u32> {
+        let inner = self.inner.borrow();
+        let window = inner.as_ref()?.window.window_handle().ok()?;
+        match window.as_raw() {
+            RawWindowHandle::Xlib(handle) => Some(handle.window as u32),
+            RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+            _ => None,
+        }
     }
 
     pub fn open_window(
